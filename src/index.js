@@ -1,5 +1,9 @@
 'use strict';
 
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
 const { TredyeFlowService } = require('./service/flow-service');
 const { ZerodhaMcpClient } = require('./zerodha/mcp-client');
 const {
@@ -10,10 +14,19 @@ const {
 
 if (require.main === module) {
   const args = new Set(process.argv.slice(2));
-  const service = new TredyeFlowService({
-    demo: args.has('--demo'),
-    dryRun: args.has('--dry-run'),
-  });
+  const options = { demo: args.has('--demo'), dryRun: args.has('--dry-run') };
+  if (args.has('--showcase')) {
+    // generated data in a throwaway folder: saved tokens, candles and alerts are neither read nor written
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'showcase-'));
+    Object.assign(options, {
+      demo: true,
+      showcase: true,
+      dbPath: path.join(dir, 'flow.db'),
+      envPath: path.join(dir, 'none.env'),
+      upstox: { tokenFile: path.join(dir, 'upstox.json'), instrumentsFile: path.join(dir, 'instruments.json') },
+    });
+  }
+  const service = new TredyeFlowService(options);
   service.start().catch(err => {
     console.error('Fatal error starting Tredye Flow Alerts:', err);
     process.exit(1);

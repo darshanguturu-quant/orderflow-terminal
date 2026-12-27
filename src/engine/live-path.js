@@ -8,10 +8,8 @@ const OPEN_MIN = 9 * 60 + 15;
 const CLOSE_MIN = 15 * 60 + 30;
 
 const istDay = ms => new Date(ms + IST_MS).toISOString().slice(0, 10);
-const istMinute = ms => {
-  const d = new Date(ms + IST_MS);
-  return d.getUTCHours() * 60 + d.getUTCMinutes();
-};
+const DAY_MS = 86400000;
+const istMinute = ms => Math.floor(((((ms + IST_MS) % DAY_MS) + DAY_MS) % DAY_MS) / 60000);
 const isTradingDate = day => {
   const wd = new Date(`${day}T12:00:00Z`).getUTCDay();
   return wd !== 0 && wd !== 6 && !NSE_HOLIDAYS.has(day);
@@ -21,7 +19,22 @@ const isTradingDate = day => {
  * The session the dashboard should show at `ms`: today once 09:15 has passed on a trading day,
  * otherwise the last trading day before it (evenings, nights, weekends, holidays, pre-open).
  */
+// the answer only changes on a minute boundary, and one recompute asks thousands of times
+let memoMinute = NaN;
+let memoDay = '';
 function sessionDay(ms = Date.now()) {
+  const minute = Math.floor(ms / 60000);
+  if (minute !== memoMinute) {
+    memoDay = findSessionDay(ms);
+    memoMinute = minute;
+  }
+  return memoDay;
+}
+/** forget the memoized answer, after the holiday list changes */
+function resetSessionDayMemo() {
+  memoMinute = NaN;
+}
+function findSessionDay(ms) {
   let day = istDay(ms);
   if (isTradingDate(day) && istMinute(ms) >= OPEN_MIN) return day;
   for (let i = 0; i < 15; i++) {
@@ -81,6 +94,7 @@ class LivePathTracker {
       if (live) st.bars.set(slot, [c[1], Math.max(c[2], live[1]), Math.min(c[3], live[2]), live[3], Math.max(c[5] || 0, live[4])]);
       else st.bars.set(slot, [c[1], c[2], c[3], c[4], c[5] || 0]);
     }
+    st.cache = null;
     st.seeded = true;
     st.seededAt = nowMs;
     this.dirty = true;
@@ -121,6 +135,9 @@ class LivePathTracker {
       st.lastVtt = cum;
     }
     const b = st.bars.get(slot);
+    // a repeat of the same price with no new volume leaves the bar, and the cached candles, as they are
+    if (b && p <= b[1] && p >= b[2] && p === b[3] && dv === 0) return;
+    st.cache = null;
     if (!b) st.bars.set(slot, [p, p, p, p, dv]);
     else {
       b[1] = Math.max(b[1], p);
@@ -149,6 +166,7 @@ class LivePathTracker {
     for (const [sym, s] of Object.entries(saved.symbols)) {
       const st = this._state(sym, saved.day);
       for (const [slot, ...b] of s.bars || []) if (!st.bars.has(slot)) st.bars.set(slot, b);
+      st.cache = null;
       st.seeded = st.seeded || Boolean(s.seeded);
       st.seededAt = Math.max(st.seededAt || 0, Number(s.seededAt) || 0);
       if (Number.isFinite(s.lastVtt)) st.lastVtt = s.lastVtt;
@@ -166,36 +184,51 @@ class LivePathTracker {
    * Buckets are contiguous from the first to the last one with data: a bucket with no trades (live
    * ticks can arrive with gaps) repeats the previous close with zero volume, so every consumer can
    * place candle i at 09:15 + i × iv without drifting in time.
+   *
+   * The result is cached until the tape changes: callers must not mutate it.
    */
   candles(sym, nowMs = Date.now(), iv = this.iv) {
     const day = sessionDay(nowMs);
     const st = this.bySymbol.get(sym);
     if (!st || st.day !== day || !st.bars.size) return [];
     const step = Math.max(1, Math.round(iv / this.iv));
+    if (!st.cache) st.cache = new Map();
+    const hit = st.cache.get(step);
+    if (hit) return hit;
     const base = Date.parse(`${day}T09:15:00+05:30`);
-    const agg = new Map();
-    for (const [slot, b] of [...st.bars.entries()].sort((a, c) => a[0] - c[0])) {
-      const k = Math.floor(slot / step);
-      const a = agg.get(k);
-      if (!a) agg.set(k, [b[0], b[1], b[2], b[3], b[4]]);
-      else {
-        a[1] = Math.max(a[1], b[1]);
-        a[2] = Math.min(a[2], b[2]);
-        a[3] = b[3];
-        a[4] += b[4];
+    // ticks append in slot order; only a backfill lands out of order, so sort just then (and keep it)
+    let lastSlot = -1;
+    for (const slot of st.bars.keys()) {
+      if (slot < lastSlot) {
+        st.bars = new Map([...st.bars].sort((x, y) => x[0] - y[0]));
+        break;
       }
+      lastSlot = slot;
     }
-    const keys = [...agg.keys()];
-    const k0 = Math.min(...keys), k1 = Math.max(...keys);
+    const tsOf = k => Math.floor((base + k * step * this.iv * 60000) / 1000);
     const out = [];
-    let prev = null;
-    for (let k = k0; k <= k1; k++) {
-      const b = agg.get(k) || [prev[3], prev[3], prev[3], prev[3], 0];
-      out.push([Math.floor((base + k * step * this.iv * 60000) / 1000), ...b]);
-      prev = b;
+    let cur = null;
+    let curK = 0;
+    for (const [slot, b] of st.bars) {
+      const k = Math.floor(slot / step);
+      if (cur && k === curK) {
+        cur[2] = Math.max(cur[2], b[1]);
+        cur[3] = Math.min(cur[3], b[2]);
+        cur[4] = b[3];
+        cur[5] += b[4];
+        continue;
+      }
+      if (cur) {
+        const close = cur[4];
+        for (let gap = curK + 1; gap < k; gap++) out.push([tsOf(gap), close, close, close, close, 0]);
+      }
+      cur = [tsOf(k), b[0], b[1], b[2], b[3], b[4]];
+      curK = k;
+      out.push(cur);
     }
+    st.cache.set(step, out);
     return out;
   }
 }
 
-module.exports = { LivePathTracker, istDay, sessionDay, sessionLive, sessionCloseMs };
+module.exports = { LivePathTracker, istDay, sessionDay, resetSessionDayMemo, sessionLive, sessionCloseMs };

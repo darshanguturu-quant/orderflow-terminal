@@ -427,7 +427,7 @@ function obControlsMount() {
         // the built-in sample stands in when no live stock list is available: never shown as LIVE
         const uni = obMeta().universe || {};
         const sample = uni.source === "SAMPLE";
-        const prefix = st.tokenExpired ? "TOKEN EXPIRED" : stalled ? `STALLED ${obGap(gapS)}` : sample ? "SAMPLE" : (st.state || "LIVE");
+        const prefix = st.tokenExpired ? "TOKEN EXPIRED" : stalled ? `STALLED ${obGap(gapS)}` : sample ? "SAMPLE" : !obMktOpen() ? "CLOSED" : (st.state || "LIVE");
         const nextClk = `${prefix} ${hrs}:${min}:${sec}`;
         if (clockEl.textContent !== nextClk) clockEl.textContent = nextClk;
         const box = clockEl.parentElement;

@@ -1,10 +1,13 @@
 'use strict';
 
+const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
 const express = require('express');
 const compression = require('compression');
 const { getFontsBundleCss } = require('./fonts-bundle');
+const { statusView, diffState } = require('./state-delta');
+const { mountLabRoutes } = require('./lab-routes');
 const {
   getOrderBlockCssBundle,
   getOrderBlockLightCss,
@@ -39,18 +42,79 @@ function isAllowedLocalHost(hostHeader, boundPort) {
   return /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(raw);
 }
 
-function createDashboardServer(appController) {
-  const sseClients = new Set();
+// a client this far behind on the event stream is dropped (it reconnects and gets fresh state)
+const SSE_MAX_BUFFERED_BYTES = 8 * 1024 * 1024;
 
-  function broadcast(event, data) {
-    const msg = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-    for (const client of sseClients) {
-      try {
-        client.write(msg);
-      } catch {
+/**
+ * Browsers send Origin on cross-site POSTs, and a form or no-cors fetch needs no preflight, so
+ * without this any web page could disconnect the broker or switch provider on this server.
+ * Requests with neither header (curl, scripts) are not from a browser page.
+ */
+function isCrossSiteRequest(req) {
+  if (req.headers['sec-fetch-site'] === 'cross-site') return true;
+  const origin = req.headers.origin;
+  if (origin === undefined) return false;
+  return String(origin).toLowerCase() !== `http://${String(req.headers.host).toLowerCase()}`;
+}
+
+function createDashboardServer(appController) {
+  // response -> what it asked for: 'full' (default), 'status' (?view=status) or 'delta' (?v=2)
+  const sseClients = new Map();
+  // what the delta clients currently hold
+  let deltaBase = null;
+  let deltaSeq = 0;
+
+  const sseMessage = (event, data) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+
+  function send(client, msg) {
+    try {
+      if (client.writableLength > SSE_MAX_BUFFERED_BYTES) {
         sseClients.delete(client);
+        client.destroy();
+        return;
       }
+      client.write(msg);
+    } catch {
+      sseClients.delete(client);
     }
+  }
+
+  const clientsOf = (...modes) => [...sseClients].filter(([, mode]) => modes.includes(mode)).map(([client]) => client);
+
+  /** Move the delta baseline to `state` and send what changed to the clients already on it. */
+  function publishDelta(state) {
+    const { base, patch } = diffState(deltaBase, state);
+    deltaBase = base;
+    if (!patch) return;
+    deltaSeq += 1;
+    const clients = clientsOf('delta');
+    if (!clients.length) return;
+    const msg = sseMessage('patch', { seq: deltaSeq, ...patch });
+    for (const client of clients) send(client, msg);
+  }
+
+  // each form is built only when a client of that kind is connected
+  function broadcast(event, data) {
+    if (sseClients.size === 0) return;
+    if (event === 'state') {
+      const full = clientsOf('full');
+      if (full.length) {
+        const msg = sseMessage(event, data);
+        for (const client of full) send(client, msg);
+      }
+      const status = clientsOf('status');
+      if (status.length) {
+        const msg = sseMessage(event, statusView(data));
+        for (const client of status) send(client, msg);
+      }
+      if (clientsOf('delta').length) publishDelta(data);
+      return;
+    }
+    // a status client has no use for the list of ticked symbols
+    const clients = event === 'upstox_tick' ? clientsOf('full', 'delta') : [...sseClients.keys()];
+    if (!clients.length) return;
+    const msg = sseMessage(event, data);
+    for (const client of clients) send(client, msg);
   }
 
   const app = express();
@@ -64,6 +128,12 @@ function createDashboardServer(appController) {
     const boundPort = server.address()?.port;
     if (!isAllowedLocalHost(req.headers.host, boundPort)) {
       return res.status(403).json({ error: 'Forbidden: invalid Host header' });
+    }
+    res.set('X-Content-Type-Options', 'nosniff');
+    res.set('X-Frame-Options', 'SAMEORIGIN');
+    res.set('Referrer-Policy', 'no-referrer');
+    if (req.method !== 'GET' && req.method !== 'HEAD' && isCrossSiteRequest(req)) {
+      return res.status(403).json({ error: 'Forbidden: cross-site request' });
     }
     return next();
   });
@@ -99,9 +169,29 @@ function createDashboardServer(appController) {
       'Cache-Control': 'no-cache, no-transform',
       Connection: 'keep-alive',
     });
-    res.write(`event: state\ndata: ${JSON.stringify(appController.getPublicState())}\n\n`);
-    sseClients.add(res);
-    req.on('close', () => sseClients.delete(res));
+    const state = appController.getPublicState();
+    let mode = 'full';
+    if (req.query.v === '2') {
+      mode = 'delta';
+      publishDelta(state); // bring the others up to date, so everyone shares one baseline
+      res.write(sseMessage('snapshot', { seq: deltaSeq, state }));
+    } else if (req.query.view === 'status') {
+      mode = 'status';
+      res.write(sseMessage('state', statusView(state)));
+    } else {
+      res.write(sseMessage('state', state));
+    }
+    sseClients.set(res, mode);
+    req.on('close', () => {
+      sseClients.delete(res);
+      if (!clientsOf('delta').length) deltaBase = null; // do not hold a copy for nobody
+    });
+  });
+
+  // Liveness and diagnostics: no tokens, keys or account details
+  app.get('/api/health', (_req, res) => {
+    res.set('Cache-Control', 'no-store');
+    res.json({ ok: true, ...appController.getHealth?.(), sseClients: sseClients.size });
   });
 
   // Full dashboard state
@@ -109,6 +199,9 @@ function createDashboardServer(appController) {
     res.set('Cache-Control', 'no-store');
     res.json(appController.getPublicState());
   });
+
+  // Live Market Testing page and its read-only API (/live, /api/lab/*)
+  mountLabRoutes(app, appController, { asyncHandler, publicDir: PUBLIC_DIR });
 
   // 5-Stage Visual Funnel Live Snapshot (/api/ob/live/snapshot)
   app.get(
@@ -127,7 +220,8 @@ function createDashboardServer(appController) {
   app.get(
     '/api/stock/:symbol',
     asyncHandler(async (req, res) => {
-      const symbol = decodeURIComponent(req.params.symbol).toUpperCase();
+      // Express has already decoded the parameter; decoding again threw on a literal "%"
+      const symbol = String(req.params.symbol).toUpperCase();
       const detail = await appController.getStockDetail(symbol);
       if (!detail) {
         return res.status(404).json({ error: `Stock ${symbol} not found in current snapshot` });
@@ -410,7 +504,13 @@ function createDashboardServer(appController) {
     res.sendFile(path.join(CLIENT_SETTINGS_DIR, 'settings-controller.js'));
   });
   app.get('/market-hours.js', (_req, res) => {
-    res.sendFile(path.resolve(__dirname, '../market/hours.js'));
+    const { NSE_EXTRA_HOLIDAYS: extra, NSE_CANCELLED_HOLIDAYS: cancelled } = process.env;
+    const file = path.resolve(__dirname, '../market/hours.js');
+    if (!extra && !cancelled) return res.sendFile(file);
+    // the page must agree with the server on which days are closed
+    const args = JSON.stringify({ extra, cancelled }).replace(/</g, '\\u003c');
+    res.set('Cache-Control', 'public, max-age=0, must-revalidate');
+    return res.type('application/javascript').send(`${fs.readFileSync(file, 'utf8')}\n;globalThis.NSEMarketHours.applyHolidayOverrides(${args});\n`);
   });
 
   // Order Block Terminal & dedicated Settings page
@@ -461,7 +561,7 @@ function createDashboardServer(appController) {
     res.status(err.status || 500).json({ error: err.message || 'Internal Server Error' });
   });
 
-  return { server, broadcast };
+  return { server, broadcast, clientCount: () => sseClients.size };
 }
 
 module.exports = { createDashboardServer };

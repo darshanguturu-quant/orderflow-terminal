@@ -4,24 +4,79 @@
   const IST_TIMEZONE = 'Asia/Kolkata';
   const IST_OFFSET_MS = 330 * 60 * 1000;
 
-  // NSE Market Holidays (2026 list; extend as needed)
-  const NSE_HOLIDAYS = new Set([
-    '2026-01-26', // Republic Day
-    '2026-03-03', // Holi
-    '2026-03-26', // Sri Ram Navami
-    '2026-03-31', // Mahavir Jayanti
-    '2026-04-03', // Good Friday
-    '2026-04-14', // Dr. Baba Saheb Ambedkar Jayanti
-    '2026-05-01', // Maharashtra Day
-    '2026-05-27', // Bakri Id
-    '2026-06-26', // Muharram
-    '2026-09-14', // Ganesh Chaturthi
-    '2026-10-02', // Mahatma Gandhi Jayanti
-    '2026-10-20', // Dussehra
-    '2026-11-10', // Diwali-Balipratipada
-    '2026-11-24', // Gurunanak Jayanti
-    '2026-12-25', // Christmas
-  ]);
+  /*
+   * NSE equity and equity-derivatives trading holidays, one entry per year. Weekend holidays are
+   * left out: weekends are closed anyway. To add a year, copy an entry from the exchange circular,
+   * record where the dates came from, and run test/calendar.test.js (docs/MARKET_CALENDAR.md).
+   * Holidays announced mid-year need no code change: NSE_EXTRA_HOLIDAYS / NSE_CANCELLED_HOLIDAYS.
+   * Special sessions (Muhurat trading) are not modelled: the day counts as closed.
+   */
+  const NSE_CALENDAR = {
+    2026: {
+      source: 'carried over from the upstream repository',
+      verification: 'not re-verified against an exchange circular',
+      holidays: {
+        '2026-01-26': 'Republic Day',
+        '2026-03-03': 'Holi',
+        '2026-03-26': 'Sri Ram Navami',
+        '2026-03-31': 'Mahavir Jayanti',
+        '2026-04-03': 'Good Friday',
+        '2026-04-14': 'Dr. Baba Saheb Ambedkar Jayanti',
+        '2026-05-01': 'Maharashtra Day',
+        '2026-05-27': 'Bakri Id',
+        '2026-06-26': 'Muharram',
+        '2026-09-14': 'Ganesh Chaturthi',
+        '2026-10-02': 'Mahatma Gandhi Jayanti',
+        '2026-10-20': 'Dussehra',
+        '2026-11-10': 'Diwali-Balipratipada',
+        '2026-11-24': 'Gurunanak Jayanti',
+        '2026-12-25': 'Christmas',
+      },
+    },
+    2027: {
+      source: 'NSE circular NSE/CMTR/78111 dated 2026-12-22; https://zerodha.com/marketintel/holiday-calendar/',
+      verification:
+        'retrieved 2026-12-27: Zerodha calendar read in full and matched against a search extract of the circular; the circular PDF itself could not be opened',
+      holidays: {
+        '2027-01-26': 'Republic Day',
+        '2027-03-10': 'Id-Ul-Fitr (Ramadan Eid)',
+        '2027-03-22': 'Holi',
+        '2027-03-26': 'Good Friday',
+        '2027-04-14': 'Dr. Baba Saheb Ambedkar Jayanti',
+        '2027-04-15': 'Shri Ram Navami',
+        '2027-04-19': 'Shri Mahavir Jayanti',
+        '2027-05-17': 'Bakri Id',
+        '2027-06-16': 'Muharram',
+        '2027-10-29': 'Diwali Laxmi Pujan (Muhurat session, not modelled)',
+      },
+    },
+  };
+
+  const NSE_HOLIDAYS = new Set(Object.values(NSE_CALENDAR).flatMap(y => Object.keys(y.holidays)));
+
+  // years with a calendar; in any other year holidays cannot be recognised
+  const HOLIDAY_YEARS = new Set(Object.keys(NSE_CALENDAR));
+
+  const isDate = d => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) return false;
+    const ms = Date.parse(`${d}T00:00:00Z`);
+    return Number.isFinite(ms) && new Date(ms).toISOString().startsWith(d);
+  };
+
+  /** "2027-02-18, 2027-03-11" or an array → { good, bad } */
+  function parseDates(list) {
+    const items = (Array.isArray(list) ? list : String(list || '').split(',')).map(d => String(d).trim()).filter(Boolean);
+    return { good: items.filter(isDate), bad: items.filter(d => !isDate(d)) };
+  }
+
+  /** Apply mid-year changes on top of the listed calendar. Invalid dates are returned, not applied. */
+  function applyHolidayOverrides({ extra, cancelled } = {}) {
+    const add = parseDates(extra);
+    const drop = parseDates(cancelled);
+    for (const d of add.good) NSE_HOLIDAYS.add(d);
+    for (const d of drop.good) NSE_HOLIDAYS.delete(d);
+    return { added: add.good, cancelled: drop.good, invalid: [...add.bad, ...drop.bad] };
+  }
 
   const istFormatter = new Intl.DateTimeFormat('en-CA', {
     timeZone: IST_TIMEZONE,
@@ -164,6 +219,7 @@
       phase,
       ist,
       isTradingDay,
+      holidayCalendarCovered: HOLIDAY_YEARS.has(String(ist.year)),
       sessionWindow: '09:15–15:30 IST',
       statusLabel,
       countdownAction,
@@ -176,19 +232,25 @@
     };
   }
 
+  // constructing an Intl formatter costs far more than using one, and this runs for every order block
+  const istTimeFormatter = new Intl.DateTimeFormat('en-IN', {
+    timeZone: IST_TIMEZONE,
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
+
   function formatISTTime(unixSecOrMs) {
     if (!unixSecOrMs) return '—';
     const ms = unixSecOrMs < 1e11 ? unixSecOrMs * 1000 : unixSecOrMs;
-    return new Date(ms).toLocaleTimeString('en-IN', {
-      timeZone: IST_TIMEZONE,
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-    });
+    // format() throws on an invalid date, where toLocaleTimeString returned this text
+    return Number.isFinite(new Date(ms).getTime()) ? istTimeFormatter.format(ms) : 'Invalid Date';
   }
 
   const api = {
     NSE_HOLIDAYS,
+    NSE_CALENDAR,
+    applyHolidayOverrides,
     getISTParts,
     getMarketStatus,
     formatISTTime,

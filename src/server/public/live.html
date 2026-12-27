@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Live Market Testing</title>
+<link rel="stylesheet" href="/live.css">
+<script defer src="/live-chart.js"></script>
+<script defer src="/live.js"></script>
+</head>
+<body>
+<header class="top">
+  <a href="/app/orderblock" class="back">← Terminal</a>
+  <h1>Live Market Testing</h1>
+  <div id="modeBadge" class="badge offline" role="status" aria-live="polite">CONNECTING</div>
+  <div id="modeText" class="muted"></div>
+  <nav class="tabs">
+    <button type="button" data-tab="live" class="on">Monitor</button>
+    <button type="button" data-tab="replay">Replay</button>
+  </nav>
+  <a href="/app/settings" class="back">Broker settings</a>
+</header>
+<div id="diag" class="diag"></div>
+<p class="muted notice">Research and manual review only. This app never places orders.</p>
+
+<main id="tab-live" class="layout">
+  <aside class="panel">
+    <h2>Stocks</h2>
+    <input id="search" type="search" placeholder="Search symbol or company" autocomplete="off" aria-label="Search stocks">
+    <ul id="results" class="results"></ul>
+    <div id="quick" class="quick" aria-label="Quick picks"></div>
+    <div class="row">
+      <button type="button" id="startStop" class="primary">Stop monitoring</button>
+      <select id="sideFilter" aria-label="Filter by flow side">
+        <option value="">All sides</option>
+        <option value="BULL">Bullish</option>
+        <option value="BEAR">Bearish</option>
+      </select>
+    </div>
+    <div id="refresh" class="muted"></div>
+    <div class="scroll"><table class="watch">
+      <thead><tr><th>Stock</th><th>LTP</th><th>Chg</th><th>Flow</th><th>Zone</th><th></th></tr></thead>
+      <tbody id="watch"></tbody>
+    </table></div>
+  </aside>
+
+  <section class="content">
+    <div id="empty" class="panel muted">Add a stock from the search box or the quick picks.</div>
+    <div id="detail" hidden>
+      <div class="panel">
+        <div class="row spread">
+          <h2 id="dTitle"></h2>
+          <span id="dState" class="tag"></span>
+        </div>
+        <div id="quote" class="tiles"></div>
+      </div>
+
+      <div class="panel">
+        <div class="row spread">
+          <h2>Chart</h2>
+          <div class="row" role="group" aria-label="Timeframe">
+            <button type="button" data-tf="1">1m</button>
+            <button type="button" data-tf="3" class="on">3m</button>
+            <button type="button" data-tf="5">5m</button>
+            <button type="button" data-tf="15">15m</button>
+            <button type="button" id="latest">Latest</button>
+          </div>
+        </div>
+        <div id="chart" class="chart"></div>
+        <div class="legend">
+          <span><i class="k up"></i> Up candle (hollow)</span>
+          <span><i class="k down"></i> Down candle (filled)</span>
+          <span><i class="k vwap"></i> VWAP (candle estimate)</span>
+          <span><i class="k poc"></i> POC (candle estimate)</span>
+          <span><i class="k zbull"></i> Bullish block</span>
+          <span><i class="k zbear"></i> Bearish block</span>
+          <span>Dashed candle = still forming. Drag to pan, scroll to zoom.</span>
+        </div>
+        <div id="chartNote" class="muted"></div>
+      </div>
+
+      <div class="panel">
+        <h2>Order blocks <span class="muted">detected on closed 3-minute candles, the same ones alerts use</span></h2>
+        <div id="atr" class="muted"></div>
+        <div class="scroll"><table>
+          <thead><tr><th>Side</th><th>Formed</th><th>Low</th><th>High</th><th>Price is</th><th>Distance</th><th>Width</th><th>Width/ATR</th><th>Quality</th><th>Retested</th><th>Status</th></tr></thead>
+          <tbody id="blocks"></tbody>
+        </table></div>
+        <div id="plan" class="muted"></div>
+      </div>
+
+      <div class="panel">
+        <h2>Order flow</h2>
+        <div id="flowNote" class="muted"></div>
+        <div id="pressure" class="tiles"></div>
+        <div class="two">
+          <div><h3>Net aggressor volume (buy − sell), by minute</h3><div id="cvdChart" class="mini"></div></div>
+          <div><h3>Volume at price (buy | sell | unknown)</h3><div id="profile" class="profile"></div></div>
+        </div>
+        <ul id="checks" class="checks"></ul>
+      </div>
+
+      <div class="panel">
+        <h2>Why this stock does or does not alert</h2>
+        <div id="explain"></div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2>Alert history <span class="muted">your monitored stocks</span></h2>
+      <div class="scroll"><table>
+        <thead><tr><th>Time (IST)</th><th>Stock</th><th>Type</th><th>Side</th><th>LTP then</th><th>LTP now</th><th>Flow</th><th>Setup</th><th>Zone</th><th>Mode</th><th>+15m</th></tr></thead>
+        <tbody id="alerts"></tbody>
+      </table></div>
+    </div>
+  </section>
+</main>
+
+<main id="tab-replay" class="content wide" hidden>
+  <div class="panel">
+    <h2>Replay a past session</h2>
+    <p class="muted">Historical data, loaded separately. It never changes the live view or raises alerts.</p>
+    <div class="row">
+      <select id="rSymbol" aria-label="Stock"></select>
+      <select id="rDay" aria-label="Session"></select>
+      <button type="button" id="rLoad" class="primary">Load</button>
+      <button type="button" id="rPlay">Play</button>
+      <input id="rSlider" type="range" min="0" max="0" value="0" aria-label="Replay position">
+      <span id="rTime"></span>
+    </div>
+    <div id="rStatus" class="muted"></div>
+    <div id="rChart" class="chart"></div>
+  </div>
+  <div class="panel">
+    <h2>Blocks at this moment</h2>
+    <div class="scroll"><table>
+      <thead><tr><th>Side</th><th>Formed</th><th>Low</th><th>High</th><th>Distance</th><th>Quality</th><th>Status</th></tr></thead>
+      <tbody id="rBlocks"></tbody>
+    </table></div>
+  </div>
+  <div class="panel">
+    <h2>Price events up to this moment <span class="muted">computed from candles; these are not alerts</span></h2>
+    <div class="scroll"><table>
+      <thead><tr><th>Time</th><th>Event</th><th>Side</th><th>Zone</th><th>Price</th><th>+5m</th><th>+15m</th><th>+30m</th></tr></thead>
+      <tbody id="rEvents"></tbody>
+    </table></div>
+  </div>
+  <div class="panel">
+    <h2>What the app recorded that day</h2>
+    <div class="scroll"><table>
+      <thead><tr><th>Time</th><th>Alert or poll</th><th>Side</th><th>Price</th><th>Flow</th><th>Buy %</th><th>Book imbalance</th><th>+15m</th></tr></thead>
+      <tbody id="rRecorded"></tbody>
+    </table></div>
+  </div>
+</main>
+</body>
+</html>

@@ -106,7 +106,7 @@ function detectOrderBlocks(rawCandles = [], options = {}) {
         action: bull ? 'BUY' : 'SELL',
         i: l,
         t: r[0],
-        timeIST: formatISTTime(r[0]),
+        timeIST: null, // formatted below, for the selected blocks only
         top: Number(top.toFixed(2)),
         bot: Number(bot.toFixed(2)),
         mid: Number(((top + bot) / 2).toFixed(2)),
@@ -135,6 +135,7 @@ function detectOrderBlocks(rawCandles = [], options = {}) {
     }
   }
 
+  for (const ob of selected) ob.timeIST = formatISTTime(ob.t);
   return selected;
 }
 

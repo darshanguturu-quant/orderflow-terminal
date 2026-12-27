@@ -143,7 +143,7 @@ function simulate(day, j, bull, entry, stop) {
  * Every retest of every block in one session, for each zone / stop variant.
  * @returns array of events
  */
-function backtestDay(day, { symbol = '', date = '', zones = ['wick', 'body'], stops = ['zone25', 'atr50'], maxTouches = 2, rng = Math.random } = {}) {
+function backtestDay(day, { symbol = '', date = '', zones = ['wick', 'body'], stops = ['zone25', 'atr50'], maxTouches = 2, rng = Math.random, skipped = null } = {}) {
   if (!Array.isArray(day) || day.length < 20) return [];
   const blocks = findBlocksCausal(day);
   const events = [];
@@ -212,7 +212,12 @@ function backtestDay(day, { symbol = '', date = '', zones = ['wick', 'body'], st
             : stopKind === 'atr50'
               ? top + 0.5 * atr
               : top + 0.25 * Math.max(top - bot, entry * 0.0015);
-          if (blk.bull ? !(entry > stop) : !(entry < stop)) continue;
+          // opened beyond the stop: there is no risk to measure in R, so it is left out (and counted,
+          // because leaving these out flatters the results by at least their costs)
+          if (blk.bull ? !(entry > stop) : !(entry < stop)) {
+            if (skipped) skipped[`${zoneKind}/${stopKind}`] = (skipped[`${zoneKind}/${stopKind}`] || 0) + 1;
+            continue;
+          }
           const sim = simulate(day, j, blk.bull, entry, stop);
           // control: same side and risk %, entered at the open of a random later bar of the same session
           const cj = Math.min(n - 2, blk.born + 1 + Math.floor(rng() * Math.max(1, n - blk.born - 2)));

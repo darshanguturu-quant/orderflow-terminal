@@ -55,8 +55,15 @@ class UpstoxClient {
         ? options.redirectUri
         : process.env.UPSTOX_REDIRECT_URI || `http://localhost:${process.env.PORT || 4600}/api/upstox/callback`
     ).trim();
-    // REST requests wait without a limit unless this is set (scripts/backtest-ob.js sets 30 s)
+    // REST requests wait without a limit unless this is set (UPSTOX_REQUEST_TIMEOUT_MS for the
+    // dashboard; scripts/backtest-ob.js sets 30 s)
     this.requestTimeoutMs = Number(options.requestTimeoutMs) > 0 ? Number(options.requestTimeoutMs) : 0;
+    // live-feed lifecycle limits: the feed is always bounded, or one stalled step blocks every retry
+    this.wsHandshakeTimeoutMs = options.wsHandshakeTimeoutMs ?? 15000;
+    this.wsAuthorizeTimeoutMs = options.wsAuthorizeTimeoutMs ?? 15000;
+    this.wsHeartbeatMs = options.wsHeartbeatMs ?? 30000;
+    this.wsStableMs = options.wsStableMs ?? 60000; // open this long, then a drop retries quickly again
+    this.wsBadFrames = 0;
     this.tokenFile = options.tokenFile || path.join(process.cwd(), 'data', 'upstox-token.json');
     this.instrumentsFile =
       options.instrumentsFile || path.join(process.cwd(), 'data', 'upstox-instruments-map.json');
@@ -293,6 +300,7 @@ class UpstoxClient {
       wsTickAt: this.wsTickAt || null,
       wsActiveStocks: activeCount(this.wsTickAtBySymbol, Date.now()),
       wsSilentReconnects: this.wsSilentReconnects,
+      wsBadFrames: this.wsBadFrames,
       // why the live feed is down, and since when (null once it opens or is stopped on purpose)
       wsError: this.wsError || null,
       wsErrorSince: this.wsErrorSince || null,
@@ -340,6 +348,8 @@ class UpstoxClient {
         'Content-Type': 'application/x-www-form-urlencoded',
       },
       body: body.toString(),
+      // not retried: an authorization code can be used only once
+      ...(this.requestTimeoutMs ? { signal: AbortSignal.timeout(this.requestTimeoutMs) } : {}),
     });
 
     const json = await res.json().catch(() => ({}));
@@ -367,20 +377,28 @@ class UpstoxClient {
     return this.userProfile;
   }
 
-  async _fetchJson(endpointPath, token) {
-    const res = await fetch(`${UPSTOX_API_BASE}${endpointPath}`, {
-      headers: {
-        Accept: 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      ...(this.requestTimeoutMs ? { signal: AbortSignal.timeout(this.requestTimeoutMs) } : {}),
-    });
-    const json = await res.json().catch(err => {
-      // a body cut off by the timeout is a failed request, not an empty answer
-      if (err?.name === 'TimeoutError' || err?.name === 'AbortError') throw err;
-      return {};
-    });
-    return { res, json };
+  async _fetchJson(endpointPath, token, timeoutMs = this.requestTimeoutMs) {
+    try {
+      const res = await fetch(`${UPSTOX_API_BASE}${endpointPath}`, {
+        headers: {
+          Accept: 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        ...(timeoutMs ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
+      });
+      const json = await res.json().catch(err => {
+        // a body cut off by the timeout is a failed request, not an empty answer
+        if (err?.name === 'TimeoutError' || err?.name === 'AbortError') throw err;
+        return {};
+      });
+      return { res, json };
+    } catch (err) {
+      if (err?.name !== 'TimeoutError') throw err;
+      const timedOut = new Error(`Upstox request timed out after ${timeoutMs} ms`, { cause: err });
+      timedOut.name = 'TimeoutError';
+      this.lastError = timedOut.message;
+      throw timedOut;
+    }
   }
 
   _extractErrorMessage(json, fallback) {
@@ -401,9 +419,9 @@ class UpstoxClient {
     );
   }
 
-  async _tryExtendedFallback(endpointPath) {
+  async _tryExtendedFallback(endpointPath, timeoutMs) {
     if (!this._canUseExtendedFallback()) return null;
-    const { res, json } = await this._fetchJson(endpointPath, this.extendedToken);
+    const { res, json } = await this._fetchJson(endpointPath, this.extendedToken, timeoutMs);
     if (res.ok) {
       this.accessToken = this.extendedToken;
       this.tokenSource = 'extended';
@@ -460,7 +478,7 @@ class UpstoxClient {
     return { ok: true, token, claims };
   }
 
-  async apiRequest(endpointPath) {
+  async apiRequest(endpointPath, { timeoutMs = this.requestTimeoutMs } = {}) {
     // After an HTTP 429 every caller backs off until the window passes, instead of each retrying
     // (and each candle fallback adding more requests) and keeping the account rate-limited.
     if (this.rateLimitedUntil && Date.now() < this.rateLimitedUntil) {
@@ -478,7 +496,7 @@ class UpstoxClient {
     }
 
     if (this.isTokenExpired()) {
-      const promoted = await this._tryExtendedFallback(endpointPath);
+      const promoted = await this._tryExtendedFallback(endpointPath, timeoutMs);
       if (promoted) return promoted;
 
       const err = new Error(
@@ -491,9 +509,9 @@ class UpstoxClient {
       throw err;
     }
 
-    const { res, json } = await this._fetchJson(endpointPath, this.accessToken);
+    const { res, json } = await this._fetchJson(endpointPath, this.accessToken, timeoutMs);
     if (res.status === 401) {
-      const promoted = await this._tryExtendedFallback(endpointPath);
+      const promoted = await this._tryExtendedFallback(endpointPath, timeoutMs);
       if (promoted) return promoted;
 
       const err = new Error(
@@ -545,7 +563,17 @@ class UpstoxClient {
     }
   }
 
+  /** One download at a time: callers that arrive during it share its result. */
   async ensureInstruments(force = false) {
+    if (!this.instrumentsInFlight) {
+      this.instrumentsInFlight = this.loadInstruments(force).finally(() => {
+        this.instrumentsInFlight = null;
+      });
+    }
+    return this.instrumentsInFlight;
+  }
+
+  async loadInstruments(force) {
     const ttlMs = 18 * 3600 * 1000;
     if (!force && this.instrumentBySymbol.size > 100 && Date.now() - this.instrumentsLoadedAt < ttlMs) {
       return;
@@ -553,6 +581,7 @@ class UpstoxClient {
 
     const res = await fetch(INSTRUMENTS_NSE_URL, {
       headers: { 'Accept-Encoding': 'gzip, deflate' },
+      signal: AbortSignal.timeout(60000),
     });
     if (!res.ok) {
       if (this.instrumentBySymbol.size > 0) return;
@@ -565,8 +594,8 @@ class UpstoxClient {
 
     const entries = [];
     const futures = {};
-    this.instrumentBySymbol.clear();
-    this.symbolByInstrumentKey.clear();
+    const bySymbol = new Map();
+    const byKey = new Map();
 
     for (const r of records) {
       if (!r || !r.instrument_key) continue;
@@ -577,7 +606,7 @@ class UpstoxClient {
       }
       if (r.segment === 'NSE_EQ' && r.instrument_type === 'EQ' && r.trading_symbol) {
         const sym = String(r.trading_symbol).toUpperCase().trim();
-        if (!this.instrumentBySymbol.has(sym)) {
+        if (!bySymbol.has(sym)) {
           const entry = {
             sym,
             key: r.instrument_key,
@@ -587,12 +616,16 @@ class UpstoxClient {
             lotSize: Number(r.lot_size || 1),
           };
           entries.push(entry);
-          this.instrumentBySymbol.set(sym, entry);
-          this.symbolByInstrumentKey.set(entry.key, sym);
+          bySymbol.set(sym, entry);
+          byKey.set(entry.key, sym);
         }
       }
     }
 
+    // an empty or unrecognised download must not wipe the list already in use
+    if (!entries.length && this.instrumentBySymbol.size > 0) return;
+    this.instrumentBySymbol = bySymbol;
+    this.symbolByInstrumentKey = byKey;
     for (const list of Object.values(futures)) list.sort((a, b) => a.expiry - b.expiry);
     this.futuresBySymbol = new Map(Object.entries(futures));
     this.instrumentsLoadedAt = Date.now();
@@ -943,7 +976,10 @@ class UpstoxClient {
 
     try {
       const FeedResponse = await this.loadProto();
-      const authJson = await this.apiRequest('/v3/feed/market-data-feed/authorize');
+      // bounded even without a REST timeout: while this attempt is pending, no other can start
+      const authJson = await this.apiRequest('/v3/feed/market-data-feed/authorize', {
+        timeoutMs: this.requestTimeoutMs || this.wsAuthorizeTimeoutMs,
+      });
       const wsUrl = authJson?.data?.authorized_redirect_uri;
       if (!wsUrl) throw new Error('Upstox WebSocket authorize returned no URL');
       // stopped (disconnect, provider switch, shutdown) while authorizing: open nothing
@@ -963,14 +999,38 @@ class UpstoxClient {
       const ws = new WebSocket(wsUrl, {
         headers: { Authorization: `Bearer ${this.accessToken}` },
         followRedirects: true,
+        // without it a connect that never answers stays CONNECTING and blocks every retry
+        handshakeTimeout: this.wsHandshakeTimeoutMs,
       });
       this.ws = ws;
+      clearTimeout(this.wsReconnectTimer);
+      this.wsReconnectTimer = null;
       this.wsRetryAt = null;
+      let openedAt = 0;
+      // a connection that died without a close frame looks open forever: ping it, and drop it when a
+      // whole interval passes with no pong and no data
+      let answered = true;
+      let heartbeat = null;
+      ws.on('pong', () => (answered = true));
 
       ws.on('open', () => {
         if (this.ws !== ws) return;
         this.wsConnected = true;
-        this.wsAttempts = 0;
+        openedAt = Date.now();
+        heartbeat = setInterval(() => {
+          if (!answered) {
+            if (this.ws === ws) this.noteWsError('Upstox live feed stopped answering');
+            ws.terminate();
+            return;
+          }
+          answered = false;
+          try {
+            ws.ping();
+          } catch {
+            // closing: the close event follows
+          }
+        }, this.wsHeartbeatMs);
+        heartbeat.unref?.();
         this.wsRefusals = 0;
         this.lastError = null;
         this.wsError = null;
@@ -994,6 +1054,7 @@ class UpstoxClient {
       });
 
       ws.on('message', data => {
+        answered = true;
         if (this.ws !== ws) return; // a replaced socket's last frames would double-count ticks
         try {
           const decoded = FeedResponse.decode(Buffer.from(data));
@@ -1090,28 +1151,39 @@ class UpstoxClient {
               this.wsTickAt = this.lastTickAt;
             }
             if (typeof this.onTickCallback === 'function') {
-              this.onTickCallback(ticks, this.marketStatus, { futures: futCount });
+              try {
+                this.onTickCallback(ticks, this.marketStatus, { futures: futCount });
+              } catch (err) {
+                this.lastError = `Tick handler failed: ${err.message}`;
+                console.error(`[upstox-ws] ${this.lastError}`);
+              }
             }
           }
         } catch {
-          // ignore malformed tick frame
+          this.wsBadFrames += 1; // a malformed frame is skipped, the feed stays up
         }
       });
 
       ws.on('error', err => {
+        if (this.ws !== ws) return; // closing a replaced socket mid-connect is not a feed error
         this.lastError = err?.message || 'Upstox WebSocket error';
-        if (this.ws !== ws) return;
         this.noteWsError(this.lastError);
         if (/Unexpected server response: 4\d\d/.test(this.lastError)) this.wsRefusals = (this.wsRefusals || 0) + 1;
       });
 
       ws.on('close', () => {
+        clearInterval(heartbeat);
         // a socket replaced by a newer one, or stopped on purpose, says nothing about the feed
         if (this.ws !== ws) return;
         this.wsConnected = false;
+        // the delay resets only after a connection that lasted: one that opens and drops at once
+        // must not be retried every few seconds for ever
+        if (openedAt && Date.now() - openedAt >= this.wsStableMs) this.wsAttempts = 0;
         this.scheduleWsRetry();
       });
     } catch (err) {
+      // an attempt overtaken by a stop or a new token leaves the retry to whoever replaced it
+      if (gen !== (this.wsGen || 0)) return;
       this.wsConnected = false;
       this.lastError = err.message;
       this.noteWsError(err.message);

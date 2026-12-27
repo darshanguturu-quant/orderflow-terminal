@@ -9,6 +9,11 @@ node scripts/backtest-ob.js --offline                                  # rerun f
 
 Engine: [`src/engine/ob-backtest.js`](../src/engine/ob-backtest.js) · runner: [`scripts/backtest-ob.js`](../scripts/backtest-ob.js) · tests: `test/ob-backtest.test.js`.
 
+> **Since this report:** the runner's baseline tables now use the live `atr50` stop, so they no
+> longer match the `zone25` baseline below. The rules under "Applied to the live logic" were chosen on
+> this data, so none of these figures tests them. The runner now reports sessions after 27 November
+> 2026 separately; none have been run yet.
+
 ## Method
 
 - **Data:** Upstox 3-minute candles (the timeframe live detection uses), 218 F&O stocks, **13,080 sessions, 2026-08-31 → 2026-11-27**.

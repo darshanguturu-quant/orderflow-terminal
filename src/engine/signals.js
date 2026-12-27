@@ -20,6 +20,34 @@ function fmtBuy(v, sell = false) {
  *   - last known strong side for watched/alerted symbols (`watchedSideBySymbol`)
  *   - per-(symbol, type) cooldown timestamps (`cooldowns` Map or DB lookup)
  */
+const RULE_TYPES = ['IN_ZONE', 'APPROACHING_OB', 'NEW_STRONG_FLOW'];
+
+/**
+ * The conditions of one alert rule with the value each one sees, for showing why a stock did or did
+ * not qualify. It restates evaluatePoll's tests; test/live-lab.test.js holds the two together.
+ */
+function ruleConditions(type, { flow, primaryOB, streakCount = 0, config = {} }) {
+  const minAgree = config.minAgree ?? 4;
+  const list = [
+    { label: 'Flow checks agreeing', met: (flow?.agree ?? 0) >= minAgree, actual: flow ? `${flow.agree}/${flow.n} ${flow.side}` : 'no flow data', required: `at least ${minAgree}` },
+  ];
+  if (type === 'NEW_STRONG_FLOW') {
+    const need = config.confirmPolls ?? 2;
+    list.push({ label: 'Consecutive polls with strong flow', met: streakCount >= need, actual: String(streakCount), required: `at least ${need}` });
+    return list;
+  }
+  list.push({ label: 'Order block on the side of the flow', met: Boolean(primaryOB), actual: primaryOB ? `${primaryOB.bot}–${primaryOB.top}` : 'none', required: 'one valid block' });
+  if (type === 'IN_ZONE') {
+    list.push({ label: 'Price inside the zone', met: primaryOB?.status === 'IN_ZONE', actual: primaryOB?.status || '—', required: 'IN_ZONE' });
+  } else {
+    const prox = config.obProximityPct ?? 0.5;
+    const d = primaryOB?.distPct;
+    list.push({ label: 'Zone untouched or holding', met: primaryOB?.status === 'UNTESTED' || primaryOB?.status === 'RETESTED_HELD', actual: primaryOB?.status || '—', required: 'UNTESTED or RETESTED_HELD' });
+    list.push({ label: 'Distance to the zone', met: d > 0 && d <= prox, actual: d === null || d === undefined ? '—' : `${d.toFixed(2)}%`, required: `above 0% and at most ${prox}%` });
+  }
+  return list;
+}
+
 class SignalEngine {
   constructor(options = {}) {
     this.streakBySymbol = new Map();       // symbol -> { side, count, firstSeenAt }
@@ -46,6 +74,24 @@ class SignalEngine {
 
   markFired(symbol, type, nowMs = Date.now()) {
     this.cooldowns.set(`${symbol}:${type}`, nowMs);
+  }
+
+  /** Read-only: each rule's conditions for one stock as the engine holds it now. Fires nothing. */
+  explain(symbol, { flow, obInfo, config = {}, candidate, alertsAllowed = true, nowMs = Date.now() }) {
+    const streak = this.streakBySymbol.get(symbol);
+    const streakCount = streak && streak.side === flow?.side ? streak.count : 0;
+    const gates = [
+      { label: 'In the top-N candidate list (only these are checked for alerts)', met: Boolean(candidate), required: `top ${config.topN ?? 5} per side` },
+      { label: 'Alerts running (live data only alerts while NSE is open)', met: Boolean(alertsAllowed) },
+      { label: 'Not snoozed', met: !this.isSnoozed(symbol, nowMs) },
+    ];
+    const open = gates.every(g => g.met);
+    const rules = RULE_TYPES.map(type => {
+      const conditions = ruleConditions(type, { flow, primaryOB: obInfo?.primaryOB, streakCount, config });
+      const coolingDown = this.isCoolingDown(symbol, type, config.cooldownMinutes ?? 20, nowMs);
+      return { type, conditions, coolingDown, qualifies: open && conditions.every(c => c.met) };
+    });
+    return { gates, rules, streakCount };
   }
 
   isSnoozed(symbol, nowMs = Date.now()) {
@@ -621,6 +667,7 @@ class SignalEngine {
 }
 
 module.exports = {
+  ruleConditions,
   SignalEngine,
   fmtPrice,
 };

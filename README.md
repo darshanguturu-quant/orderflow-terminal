@@ -1,8 +1,27 @@
 # Tredye Flow Alerts — Order Block & Order-Flow Terminal
 
-A free, open-source ([MIT](LICENSE)) local alternative to [order-block.com/app/orderblock](https://order-block.com/app/orderblock) — a self-hosted Node.js service and real-time **Order Block Terminal** (`http://localhost:4600`) that monitors **218 NSE F&O stocks** during NSE market hours (`09:15–15:30 IST`), blends **Tredye Order Flow** (`cvd`, `poc`, `buildup`, 3m profiles) with **Upstox live quotes, depth, intraday candles & WebSocket V3 ticks**, and detects actionable **Order Blocks (`₹bot–top`)**.
+A free, open-source ([MIT](LICENSE)) local, self-hosted Node.js service and real-time **Order Block Terminal** (`http://localhost:4600`) that monitors **218 NSE F&O stocks** during NSE market hours (`09:15–15:30 IST`), blends **Tredye Order Flow** (`cvd`, `poc`, `buildup`, 3m profiles) with **Upstox live quotes, depth, intraday candles & WebSocket V3 ticks**, and detects actionable **Order Blocks (`₹bot–top`)**.
 
 > **Manual Review Only:** This project is for market research and manual chart review. It **never places orders** and is not financial advice.
+
+---
+
+## My changes
+
+Added on top of [tredye-noti](https://github.com/rohitprasad-code/tredye-noti) by Rohit Prasad, which provides the original terminal.
+
+| Area | What changed |
+| :--- | :--- |
+| Live Market Testing (`/live`) | Watchlist of up to 100 F&O stocks, 1/3/5/15-minute charts, order-block states, estimated order flow, alert explanations and causal session replay. |
+| Showcase mode | `npm run showcase`: every F&O stock on generated data, labelled SAMPLE. |
+| Speed | On a synthetic 218-stock session: order-block detection 289 → 26 ms, funnel snapshot 99 → 10 ms, live tick batch 63 → 22 ms (medians of five runs). |
+| Event stream | The bundled page receives 210 bytes per update instead of 773 KB. |
+| Reliability | Upstox request timeouts, WebSocket heartbeat and reconnect fixes, server hardening, `/api/health`. |
+| Market calendar | 2027 NSE holidays, with environment overrides. |
+| Backtesting | Separate in-sample and out-of-sample reporting; baseline stop matched to live plans. |
+| Tests | 172 automated tests. |
+
+None of this has been validated against a live broker or a live market. Details: [optimization report](docs/OPTIMIZATION_REPORT.md), [testing guide](docs/LIVE_MARKET_TESTING_GUIDE.md), [validation status](docs/LIVE_MARKET_VALIDATION.md).
 
 ---
 
@@ -67,14 +86,42 @@ Then open **http://localhost:4600** in your browser.
 | `npm start` | Start the live service & dashboard (`node --env-file-if-exists=.env src/index.js`) |
 | `npm run dev` | Same as `npm start` for local development |
 | `npm run dry-run` | Print a single CLI summary of top setups & alerts and exit (`--dry-run`) |
-| `npm test` | Run the test suite (`test/*.test.js`: engine, fixes, order-block backtest and rules, live path, OI build-up, feed health, rule trend, preview capture, .env writes, Zerodha MCP, backtest cache, stock-list fallback, settings, live-feed connection — 114 tests) |
+| `npm test` | Run the test suite (`test/*.test.js`: engine, fixes, order-block backtest and rules, live path, OI build-up, feed health, rule trend, preview capture, .env writes, Zerodha MCP, backtest cache, stock-list fallback, settings, live-feed connection, hardening, holiday calendar, Upstox timeouts and feed lifecycle, event stream, backtest validation, Live Lab — 172 tests) |
+| `npm run live-check -- RELIANCE,SBIN` | With the app running in market hours, check that broker data is live and moving |
+| `npm run benchmark:lab` | Live Lab cost at 10–100 stocks on a simulated feed |
+| `npm run benchmark` | Offline performance benchmark on a generated 218-stock session; see [docs/PERFORMANCE_BASELINE.md](docs/PERFORMANCE_BASELINE.md) |
 | `npm run backtest:ob` | Backtest order-block retests on Upstox 3-minute history (`--days 90`, `--offline`); a rerun fetches only the days after the cache ends; see [docs/ORDER_BLOCK_BACKTEST.md](docs/ORDER_BLOCK_BACKTEST.md) |
 | `npm run backtest:trend` | Rebuild the week-by-week rule charts on `/edge` (`data/ob-rule-trend.json`); the server also does this after each close |
+| `npm run showcase` | The terminal with every F&O stock on **generated** data (labelled SAMPLE), for demonstrations. No broker needed; nothing is read from or written to `data/`. |
 | `npm run preview` | Re-capture the README preview from the running dashboard (`docs/demo.gif`, `preview-dark.jpg`, `preview-light.jpg`, `preview-edge.jpg`). Needs the service up, `ffmpeg`, and a Chromium (`CHROME_PATH`, Playwright's cached Chromium, or Google Chrome); about 2 minutes. `--url`, `--out`, `--keep` (keep the raw PNG slides) |
 | `npm run next:dev` | Run the standalone Next.js App Router UI shell (`src/app/`) on port `3000` |
 | `npm run build` | Build the Next.js App Router frontend (`next build`) |
 
 > **Note:** `npm start` / `npm run demo` serves the complete Express backend, API endpoints, and terminal UI at `http://localhost:4600`.
+
+---
+
+## Live Market Testing
+
+Open **http://localhost:4600/live** to pick F&O stocks and watch live candles, order-flow estimates, order blocks, alerts and past sessions. It never places orders, and it has **not yet been validated against a real broker connection**.
+
+To connect Upstox: generate an **Analytics Token** (read-only, one year) under Analytics in [Upstox Developer Apps](https://account.upstox.com/developer/apps), run `npm start`, and save the token at `/app/settings`. The badge on `/live` reads **LIVE** only when broker data is arriving while NSE is open.
+
+- [Testing guide](docs/LIVE_MARKET_TESTING_GUIDE.md): setup, use and troubleshooting
+- [Live data architecture](docs/LIVE_DATA_ARCHITECTURE.md): data flow, API and measured cost
+- [Validation status and checklist](docs/LIVE_MARKET_VALIDATION.md)
+
+---
+
+## Diagnostics
+
+`GET /api/health` reports uptime, memory, event-loop delay, poll and tick-batch timing, feed state and whether the NSE holiday list covers the current year. It contains no tokens or account details.
+
+The event stream has [smaller opt-in forms](docs/EVENT_STREAM.md). Holidays and how to update them:
+[docs/MARKET_CALENDAR.md](docs/MARKET_CALENDAR.md). `UPSTOX_REQUEST_TIMEOUT_MS` in `.env` limits each
+Upstox REST request (off by default).
+
+The server accepts changes only from its own pages or from clients that send no `Origin` (such as `curl`). Architecture, audit and security notes are in [docs/](docs/ARCHITECTURE.md).
 
 ---
 

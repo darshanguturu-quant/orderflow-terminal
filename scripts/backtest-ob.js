@@ -5,6 +5,10 @@
  * Order-block retest backtest on Upstox 3-minute history (the timeframe live detection uses).
  *
  *   node --env-file-if-exists=.env scripts/backtest-ob.js [--days 90] [--symbols A,B] [--offline] [--json out.json] [--trend [out.json]] [--quiet]
+ *     [--design-end 2026-11-27] [--cache-dir DIR]
+ *
+ * --design-end is the last session the rules were chosen on; later sessions are reported separately
+ * as out-of-sample (src/engine/backtest-validation.js).
  *
  * Candles are cached per symbol in data/backtest-cache/3m/ (git-ignored), so a rerun with
  * --offline needs no network; an online rerun only fetches the days after the cache ends.
@@ -24,10 +28,11 @@ const { UpstoxClient } = require('../src/upstox/client');
 const { ZerodhaMcpClient } = require('../src/zerodha/mcp-client');
 const { backtestDay, summarizeEvents, mean } = require('../src/engine/ob-backtest');
 const { ruleTrend } = require('../src/engine/rule-trend');
+const { DESIGN_END, validationReport } = require('../src/engine/backtest-validation');
 const { sessionDay } = require('../src/engine/live-path');
 
 const ROOT = path.join(__dirname, '..');
-const CACHE_DIR = path.join(ROOT, 'data', 'backtest-cache', '3m');
+const CACHE_DIR = typeof arg('cache-dir') === 'string' ? path.resolve(arg('cache-dir')) : path.join(ROOT, 'data', 'backtest-cache', '3m');
 const TREND_FILE = path.join(ROOT, 'data', 'ob-rule-trend.json');
 const IST_MS = 5.5 * 3600 * 1000;
 
@@ -257,6 +262,7 @@ async function main() {
   let done = 0;
   const failed = [];
   const rng = mulberry32(42);
+  const skipped = {};
   const queue = symbols.slice();
   const work = async () => {
     while (queue.length) {
@@ -277,7 +283,7 @@ async function main() {
       for (const [date, bars] of splitDays(candles)) {
         if (date < firstDay || date > lastDay) continue;
         sessions += 1;
-        events.push(...backtestDay(bars, { symbol: sym, date, rng }));
+        events.push(...backtestDay(bars, { symbol: sym, date, rng, skipped }));
       }
     }
   };
@@ -298,8 +304,9 @@ async function main() {
   console.log(`exp = average R of "limit at zone edge, target 1.5R, else stop, else exit at close"; ctrl = same side & risk entered at a random later bar`);
   console.log(`net = exp after ${COST}% round-trip cost (in R and in % of price); halves = exp in the earlier / later half of the dates`);
 
-  // the baseline is what the live code does: wick-to-wick zone, stop 0.25 × zone beyond it
-  const base = events.filter(e => e.zoneKind === 'wick' && e.stopKind === 'zone25');
+  // the baseline is what the live code does: wick-to-wick zone, stop 0.5 × ATR beyond it
+  // (OB_RULES.stopAtr; reports before 2026-12 used the older 0.25 × zone stop)
+  const base = events.filter(e => e.zoneKind === 'wick' && e.stopKind === 'atr50');
   table('Zone × stop variant (all touches)', events, e => `${e.zoneKind} / ${e.stopKind}`, halves);
   const t1 = base.filter(e => e.touch === 1);
   table('Touch number (baseline)', base, e => `touch ${e.touch}`, halves);
@@ -314,6 +321,19 @@ async function main() {
   table('Time of retest IST (1st touch)', t1, e => bucket(e.minuteOfDay, [600, 690, 810, 870], m => `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`), halves);
   table('Price vs session VWAP at retest (1st touch)', t1, e => (e.withVwap === null ? 'n/a' : e.withVwap ? 'with VWAP' : 'against VWAP'), halves);
   table('Day move in trade direction % (1st touch)', t1, e => bucket(e.dayMovePct, [-1, 0, 1, 2]), halves);
+
+  const designEnd = typeof arg('design-end') === 'string' ? arg('design-end') : DESIGN_END;
+  console.log(`\n## Rules judged on data they were not chosen on (design ≤ ${designEnd} < out-of-sample)`);
+  console.log('net R after costs ± standard error clustered by session; vs ctrl = minus the random-entry control');
+  const pm = (v, se) => (v === null ? '   —' : `${f2(v)}R ±${se === null ? '—' : se.toFixed(2)}`);
+  for (const r of validationReport(events, { designEnd, costPct: COST })) {
+    console.log(
+      `${r.setup.padEnd(20)} ${r.period.padEnd(19)} n${String(r.n).padStart(6)} days${String(r.days).padStart(4)}  net ${pm(r.netR, r.netSe)}  vs ctrl ${pm(r.vsControlR, r.vsControlSe)}  ${r.verdict}`
+    );
+  }
+  console.log('Not evidence of future profit: today\'s F&O list only (survivorship), and fills are assumed.');
+  const gaps = Object.entries(skipped).map(([k, n]) => `${k} ${n}`).join(', ');
+  if (gaps) console.log(`left out, opened beyond the stop: ${gaps}`);
 
   const trendOut = arg('trend');
   if (trendOut) {

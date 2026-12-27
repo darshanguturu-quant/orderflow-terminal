@@ -6,11 +6,10 @@ const IST_MS = 5.5 * 3600 * 1000;
 const SESSION_OPEN_MIN = 9 * 60 + 15;
 const SESSION_CLOSE_MIN = 15 * 60 + 30;
 
-const istDate = sec => new Date(sec * 1000 + IST_MS).toISOString().slice(0, 10);
-const istMinute = sec => {
-  const d = new Date(sec * 1000 + IST_MS);
-  return d.getUTCHours() * 60 + d.getUTCMinutes();
-};
+const DAY_MS = 86400000;
+// plain arithmetic (IST has no daylight saving): these run for every candle of every stock
+const istDayNumber = sec => Math.floor((sec * 1000 + IST_MS) / DAY_MS);
+const istMinute = sec => Math.floor((((sec * 1000 + IST_MS) % DAY_MS) + DAY_MS) % DAY_MS / 60000);
 
 /**
  * A stock's real intraday path for the funnel lanes, compact enough to send for every stock:
@@ -30,9 +29,9 @@ function compactIntradayPath(candles, prevClose, intervalMin = 3, { day = null }
     .sort((a, b) => a[0] - b[0]);
   if (!tuples.length) return null;
   // `day` pins the session (e.g. today in IST): candles from any other day are never a lane path
-  const session = day || istDate(tuples[tuples.length - 1][0]);
+  const session = day ? Date.parse(`${day}T00:00:00Z`) / DAY_MS : istDayNumber(tuples[tuples.length - 1][0]);
   const today = tuples.filter(c => {
-    if (istDate(c[0]) !== session) return false;
+    if (istDayNumber(c[0]) !== session) return false;
     const m = istMinute(c[0]);
     return m >= SESSION_OPEN_MIN && m < SESSION_CLOSE_MIN;
   });

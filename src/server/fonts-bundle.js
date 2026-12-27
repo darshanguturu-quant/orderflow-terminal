@@ -4,8 +4,10 @@ const path = require('path');
 const NODE_MODULES_DIR = path.resolve(__dirname, '../../node_modules');
 
 const FONT_SPECS = [
-  ['space-grotesk', 'latin-600.css'],
-  ['space-grotesk', 'latin-700.css'],
+  ['barlow-condensed', 'latin-400.css'],
+  ['barlow-condensed', 'latin-500.css'],
+  ['barlow-condensed', 'latin-600.css'],
+  ['barlow-condensed', 'latin-700.css'],
   ['inter-tight', 'latin-400.css'],
   ['inter-tight', 'latin-500.css'],
   ['inter-tight', 'latin-600.css'],

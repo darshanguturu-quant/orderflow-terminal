@@ -11,7 +11,31 @@ class FlowStore {
       fs.mkdirSync(path.dirname(resolved), { recursive: true });
     }
     this.db = new DatabaseSync(resolved);
+    this.statements = new Map();
     this.initSchema();
+  }
+
+  /** Prepared once per distinct SQL text (all of it is fixed text with bound parameters). */
+  prepare(sql) {
+    let stmt = this.statements.get(sql);
+    if (!stmt) {
+      stmt = this.db.prepare(sql);
+      this.statements.set(sql, stmt);
+    }
+    return stmt;
+  }
+
+  /** Runs `fn` as one commit (rolled back if it throws). Not re-entrant. */
+  transaction(fn) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const out = fn();
+      this.db.exec('COMMIT');
+      return out;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   initSchema() {
@@ -156,6 +180,12 @@ class FlowStore {
       );
 
       CREATE INDEX IF NOT EXISTS idx_flow_snapshots_date ON flow_snapshots(session_date);
+
+      -- what an alert was raised on (setup score, rule conditions, feed freshness), for the Live Lab
+      CREATE TABLE IF NOT EXISTS alert_context (
+        alert_id INTEGER PRIMARY KEY,
+        data TEXT NOT NULL
+      );
     `);
 
     // Additive migrations for older databases
@@ -165,7 +195,7 @@ class FlowStore {
   }
 
   insertAlert(alert) {
-    const stmt = this.db.prepare(`
+    const stmt = this.prepare(`
       INSERT INTO alerts (
         symbol, type, priority, side, action, title, message,
         ltp, chg_pct, agree, total_checks, strength_score,
@@ -208,6 +238,43 @@ class FlowStore {
     return Number(res.lastInsertRowid);
   }
 
+  insertAlertContext(alertId, context) {
+    this.prepare('INSERT OR REPLACE INTO alert_context (alert_id, data) VALUES (?, ?)').run(alertId, JSON.stringify(context));
+  }
+
+  /** Alerts with their context and outcome, newest first; optional symbol, side and time filters. */
+  listLabAlerts({ symbols = [], side = null, from = 0, to = Number.MAX_SAFE_INTEGER, limit = 200, excludeDemo = false } = {}) {
+    const where = ['a.created_at >= ?', 'a.created_at < ?'];
+    const args = [from, to];
+    if (excludeDemo) where.push("COALESCE(a.source_mode, '') NOT LIKE 'DEMO%'");
+    if (symbols.length) {
+      where.push(`a.symbol IN (${symbols.map(() => '?').join(', ')})`);
+      args.push(...symbols);
+    }
+    if (side) {
+      where.push('a.side = ?');
+      args.push(side);
+    }
+    // the SQL varies with the number of symbols, so it is not kept in the statement cache
+    return this.db
+      .prepare(`SELECT a.*, c.data AS context, o.ret_5m, o.ret_15m, o.ret_30m, o.first_hit, o.status AS outcome_status
+        FROM alerts a LEFT JOIN alert_context c ON c.alert_id = a.id LEFT JOIN alert_outcomes o ON o.alert_id = a.id
+        WHERE ${where.join(' AND ')} ORDER BY a.created_at DESC LIMIT ?`)
+      .all(...args, limit)
+      .map(r => ({ ...r, context: r.context ? JSON.parse(r.context) : null }));
+  }
+
+  /** One stock's recorded flow state at each live poll of a session. */
+  listFlowSnapshots(sessionDate, symbol) {
+    const fields = FlowStore.FLOW_SNAPSHOT_FIELDS;
+    const out = [];
+    for (const row of this.prepare('SELECT ts, data FROM flow_snapshots WHERE session_date = ? ORDER BY ts').all(sessionDate)) {
+      const hit = JSON.parse(row.data).find(t => t[0] === symbol);
+      if (hit) out.push({ ts: row.ts, ...Object.fromEntries(fields.map((f, i) => [f, hit[i]])) });
+    }
+    return out;
+  }
+
   // ---------- Alert outcomes (forward returns / MFE / MAE / first hit) ----------
 
   static FLOW_SNAPSHOT_FIELDS = [
@@ -228,14 +295,14 @@ class FlowStore {
    * @param {number} keepDays rows older than this are pruned (default 60 ≈ 200 MB at 1 poll/min)
    */
   insertFlowSnapshot(ts, sessionDate, rows, keepDays = 60) {
-    this.db
+    this
       .prepare('INSERT OR REPLACE INTO flow_snapshots (ts, session_date, data) VALUES (?, ?, ?)')
       .run(ts, sessionDate, JSON.stringify(rows));
-    this.db.prepare('DELETE FROM flow_snapshots WHERE ts < ?').run(ts - keepDays * 86400000);
+    this.prepare('DELETE FROM flow_snapshots WHERE ts < ?').run(ts - keepDays * 86400000);
   }
 
   listFlowSnapshots(fromMs, toMs = Date.now()) {
-    return this.db
+    return this
       .prepare('SELECT ts, session_date, data FROM flow_snapshots WHERE ts >= ? AND ts <= ? ORDER BY ts')
       .all(fromMs, toMs)
       .map(r => ({
@@ -247,20 +314,20 @@ class FlowStore {
 
   insertOutcome(row) {
     const cols = FlowStore.OUTCOME_COLUMNS;
-    this.db
+    this
       .prepare(`INSERT OR IGNORE INTO alert_outcomes (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`)
       .run(...cols.map(c => (row[c] === undefined ? null : row[c])));
   }
 
   updateOutcome(row) {
     const cols = FlowStore.OUTCOME_COLUMNS.filter(c => c !== 'alert_id');
-    this.db
+    this
       .prepare(`UPDATE alert_outcomes SET ${cols.map(c => `${c} = ?`).join(', ')} WHERE alert_id = ?`)
       .run(...cols.map(c => (row[c] === undefined ? null : row[c])), row.alert_id);
   }
 
   listTrackingOutcomes() {
-    return this.db
+    return this
       .prepare(`SELECT * FROM alert_outcomes WHERE status = 'TRACKING' ORDER BY created_at ASC`)
       .all()
       .map(r => ({ ...r }));
@@ -269,7 +336,7 @@ class FlowStore {
   /** Alerts joined with their outcomes since `sinceMs` (for the edge report). */
   listOutcomeRows(sinceMs = 0, { includeDemo = false } = {}) {
     const demoFilter = includeDemo ? '' : `AND (o.source_mode IS NULL OR o.source_mode NOT LIKE 'DEMO%')`;
-    return this.db
+    return this
       .prepare(`
         SELECT o.*, a.agree, a.total_checks, a.strength_score, a.ob_status, a.ob_dist_pct,
                a.ob_str, a.chg_pct, a.sector, a.title
@@ -283,7 +350,7 @@ class FlowStore {
   }
 
   getLastAlertTime(symbol, type) {
-    const stmt = this.db.prepare(`
+    const stmt = this.prepare(`
       SELECT created_at FROM alerts
       WHERE symbol = ? AND type = ?
       ORDER BY created_at DESC LIMIT 1
@@ -296,7 +363,7 @@ class FlowStore {
     const sql = includeReviewed
       ? `SELECT * FROM alerts ORDER BY created_at DESC LIMIT ?`
       : `SELECT * FROM alerts WHERE reviewed = 0 ORDER BY created_at DESC LIMIT ?`;
-    const rows = this.db.prepare(sql).all(limit);
+    const rows = this.prepare(sql).all(limit);
     return rows.map(r => ({
       id: r.id,
       symbol: r.symbol,
@@ -325,16 +392,16 @@ class FlowStore {
   }
 
   markAlertReviewed(id, reviewed = true) {
-    this.db.prepare(`UPDATE alerts SET reviewed = ? WHERE id = ?`).run(reviewed ? 1 : 0, id);
+    this.prepare(`UPDATE alerts SET reviewed = ? WHERE id = ?`).run(reviewed ? 1 : 0, id);
   }
 
   markAllAlertsReviewed() {
-    this.db.prepare(`UPDATE alerts SET reviewed = 1 WHERE reviewed = 0`).run();
+    this.prepare(`UPDATE alerts SET reviewed = 1 WHERE reviewed = 0`).run();
   }
 
   addReminder({ symbol, expectedSide, obBot, obTop, note, minutes = 15, nowMs = Date.now() }) {
     const dueAt = nowMs + Math.max(1, Number(minutes)) * 60 * 1000;
-    const stmt = this.db.prepare(`
+    const stmt = this.prepare(`
       INSERT INTO reminders (symbol, expected_side, ob_bot, ob_top, note, due_at, status, created_at)
       VALUES (?, ?, ?, ?, ?, ?, 'PENDING', ?)
     `);
@@ -361,7 +428,7 @@ class FlowStore {
   }
 
   getDueReminders(nowMs = Date.now()) {
-    const rows = this.db.prepare(`
+    const rows = this.prepare(`
       SELECT * FROM reminders
       WHERE status = 'PENDING' AND due_at <= ?
       ORDER BY due_at ASC
@@ -380,7 +447,7 @@ class FlowStore {
   }
 
   listPendingReminders() {
-    const rows = this.db.prepare(`
+    const rows = this.prepare(`
       SELECT * FROM reminders
       WHERE status = 'PENDING'
       ORDER BY due_at ASC
@@ -399,16 +466,16 @@ class FlowStore {
   }
 
   markReminderFired(id, nowMs = Date.now()) {
-    this.db.prepare(`UPDATE reminders SET status = 'FIRED', fired_at = ? WHERE id = ?`).run(nowMs, id);
+    this.prepare(`UPDATE reminders SET status = 'FIRED', fired_at = ? WHERE id = ?`).run(nowMs, id);
   }
 
   cancelReminder(id) {
-    this.db.prepare(`UPDATE reminders SET status = 'CANCELLED' WHERE id = ?`).run(id);
+    this.prepare(`UPDATE reminders SET status = 'CANCELLED' WHERE id = ?`).run(id);
   }
 
   snoozeSymbol(symbol, minutes = 30, nowMs = Date.now()) {
     const untilAt = nowMs + Math.max(1, Number(minutes)) * 60 * 1000;
-    this.db.prepare(`
+    this.prepare(`
       INSERT INTO snoozes (symbol, until_at, created_at)
       VALUES (?, ?, ?)
       ON CONFLICT(symbol) DO UPDATE SET until_at = excluded.until_at, created_at = excluded.created_at
@@ -417,11 +484,11 @@ class FlowStore {
   }
 
   unsnoozeSymbol(symbol) {
-    this.db.prepare(`DELETE FROM snoozes WHERE symbol = ?`).run(symbol.toUpperCase());
+    this.prepare(`DELETE FROM snoozes WHERE symbol = ?`).run(symbol.toUpperCase());
   }
 
   isSymbolSnoozed(symbol, nowMs = Date.now()) {
-    const row = this.db.prepare(`SELECT until_at FROM snoozes WHERE symbol = ?`).get(symbol.toUpperCase());
+    const row = this.prepare(`SELECT until_at FROM snoozes WHERE symbol = ?`).get(symbol.toUpperCase());
     if (!row) return false;
     if (Number(row.until_at) <= nowMs) {
       this.unsnoozeSymbol(symbol);
@@ -431,12 +498,12 @@ class FlowStore {
   }
 
   listActiveSnoozes(nowMs = Date.now()) {
-    this.db.prepare(`DELETE FROM snoozes WHERE until_at <= ?`).run(nowMs);
-    return this.db.prepare(`SELECT symbol, until_at AS untilAt, created_at AS createdAt FROM snoozes ORDER BY until_at ASC`).all();
+    this.prepare(`DELETE FROM snoozes WHERE until_at <= ?`).run(nowMs);
+    return this.prepare(`SELECT symbol, until_at AS untilAt, created_at AS createdAt FROM snoozes ORDER BY until_at ASC`).all();
   }
 
   getSavedSettings() {
-    const row = this.db.prepare(`SELECT value FROM settings WHERE key = 'config'`).get();
+    const row = this.prepare(`SELECT value FROM settings WHERE key = 'config'`).get();
     if (!row) return null;
     try {
       return JSON.parse(row.value);
@@ -446,7 +513,7 @@ class FlowStore {
   }
 
   saveSettings(configObj) {
-    this.db.prepare(`
+    this.prepare(`
       INSERT INTO settings (key, value) VALUES ('config', ?)
       ON CONFLICT(key) DO UPDATE SET value = excluded.value
     `).run(JSON.stringify(configObj));
@@ -467,7 +534,7 @@ class FlowStore {
     const cleanMode = mode === 'BUY_WATCH' ? 'BUY_WATCH' : 'SELL_WATCH';
     const numOrNull = v => (v === '' || v === null || v === undefined || Number.isNaN(Number(v)) ? null : Number(v));
 
-    this.db.prepare(`
+    this.prepare(`
       INSERT INTO tracker_positions (
         symbol, mode, entry_price, target_price, stop_price, qty, notes, created_at, updated_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -507,7 +574,7 @@ class FlowStore {
     const stopPrice = extra.stopPrice !== undefined ? numOrNull(extra.stopPrice) : existing.stopPrice;
     const notes = extra.notes !== undefined ? (extra.notes ? String(extra.notes).trim() : null) : existing.notes;
 
-    this.db.prepare(`
+    this.prepare(`
       UPDATE tracker_positions
       SET mode = ?, entry_price = ?, target_price = ?, stop_price = ?, notes = ?, updated_at = ?
       WHERE symbol = ?
@@ -519,30 +586,30 @@ class FlowStore {
   updateTrackerVerdict(symbol, verdict, alertFiredAt = null) {
     const sym = String(symbol || '').trim().toUpperCase();
     if (alertFiredAt) {
-      this.db.prepare(`UPDATE tracker_positions SET last_verdict = ?, last_alert_at = ? WHERE symbol = ?`).run(
+      this.prepare(`UPDATE tracker_positions SET last_verdict = ?, last_alert_at = ? WHERE symbol = ?`).run(
         verdict,
         alertFiredAt,
         sym
       );
     } else {
-      this.db.prepare(`UPDATE tracker_positions SET last_verdict = ? WHERE symbol = ?`).run(verdict, sym);
+      this.prepare(`UPDATE tracker_positions SET last_verdict = ? WHERE symbol = ?`).run(verdict, sym);
     }
   }
 
   removeTrackerItem(symbol) {
     const sym = String(symbol || '').trim().toUpperCase();
-    this.db.prepare(`DELETE FROM tracker_positions WHERE symbol = ?`).run(sym);
+    this.prepare(`DELETE FROM tracker_positions WHERE symbol = ?`).run(sym);
   }
 
   getTrackerItem(symbol) {
     const sym = String(symbol || '').trim().toUpperCase();
-    const r = this.db.prepare(`SELECT * FROM tracker_positions WHERE symbol = ?`).get(sym);
+    const r = this.prepare(`SELECT * FROM tracker_positions WHERE symbol = ?`).get(sym);
     if (!r) return null;
     return this._mapTrackerRow(r);
   }
 
   listTrackerItems() {
-    const rows = this.db.prepare(`SELECT * FROM tracker_positions ORDER BY updated_at DESC`).all();
+    const rows = this.prepare(`SELECT * FROM tracker_positions ORDER BY updated_at DESC`).all();
     return rows.map(r => this._mapTrackerRow(r));
   }
 
@@ -564,6 +631,7 @@ class FlowStore {
   }
 
   close() {
+    this.statements.clear();
     try {
       this.db.close();
     } catch {

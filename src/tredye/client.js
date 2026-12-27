@@ -12,6 +12,22 @@ function normalizeBuildup(bu) {
   return bu ? String(bu).trim().toUpperCase().replace(/\bBUILDUP$/, 'BUILD-UP') : null;
 }
 
+/**
+ * Names, sectors and labels from this feed end up in the dashboard's HTML, so characters that can
+ * open a tag or leave a quoted attribute are removed from every string. & and ' stay (M&M, Reddy's).
+ */
+function stripMarkup(value) {
+  if (typeof value === 'string') return value.replace(/[<>"`]/g, '');
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      if (typeof value[i] !== 'number') value[i] = stripMarkup(value[i]);
+    }
+  } else if (value && typeof value === 'object') {
+    for (const key of Object.keys(value)) value[key] = stripMarkup(value[key]);
+  }
+  return value;
+}
+
 class TredyeClient {
   constructor(options = {}) {
     this.baseUrl = options.baseUrl || BASE_URL;
@@ -22,6 +38,7 @@ class TredyeClient {
     this.cookieFile = options.cookieFile || path.join(process.cwd(), '.session-cookie');
     this.snapshotFile = options.snapshotFile || path.join(process.cwd(), 'data', 'last-live-snapshot.json');
     this.cookieJar = new Map(); // name -> value
+    this.requestTimeoutMs = Number(options.requestTimeoutMs) > 0 ? Number(options.requestTimeoutMs) : 15000;
     this.backoffUntilMs = 0;
     this.authenticatedUser = null;
     this.lastError = null;
@@ -140,6 +157,7 @@ class TredyeClient {
         username: normalized,
         password: this.password,
       }),
+      signal: AbortSignal.timeout(this.requestTimeoutMs),
     });
 
     this.ingestSetCookieHeaders(res.headers);
@@ -185,6 +203,7 @@ class TredyeClient {
     const res = await fetch(`${this.baseUrl}${endpointPath}`, {
       method: 'GET',
       headers,
+      signal: AbortSignal.timeout(this.requestTimeoutMs),
     });
 
     this.ingestSetCookieHeaders(res.headers);
@@ -218,7 +237,7 @@ class TredyeClient {
     }
 
     this.lastError = null;
-    return res.json();
+    return stripMarkup(await res.json());
   }
 
   async fetchDataFeed(fileName) {
@@ -230,17 +249,18 @@ class TredyeClient {
         Origin: this.baseUrl,
         Referer: `${this.baseUrl}/pulse/?view=orderflow`,
       },
+      signal: AbortSignal.timeout(this.requestTimeoutMs),
     });
     if (!res.ok) {
       throw new Error(`HTTP ${res.status} fetching ${fileName}`);
     }
-    return res.json();
+    return stripMarkup(await res.json());
   }
 
   loadCachedSnapshot() {
     try {
       if (fs.existsSync(this.snapshotFile)) {
-        const snap = JSON.parse(fs.readFileSync(this.snapshotFile, 'utf8'));
+        const snap = stripMarkup(JSON.parse(fs.readFileSync(this.snapshotFile, 'utf8')));
         if (Array.isArray(snap?.orderflow?.stocks)) {
           snap.orderflow.stocks = snap.orderflow.stocks.map(s => ({
             ...s,

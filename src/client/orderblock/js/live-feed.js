@@ -58,7 +58,8 @@
   // Real-time SSE subscription to local server poll cycle & Upstox connection state
   if (!PEEK && typeof EventSource !== "undefined") {
     try {
-      var es = new EventSource("/api/events");
+      // only the status fields are read here; the stocks come from the snapshot request
+      var es = new EventSource("/api/events?view=status");
       var lastPoll = 0;
       var lastTickAt = 0;
       var lastReloadAt = 0;

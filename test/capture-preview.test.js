@@ -21,12 +21,13 @@ test('findChrome prefers CHROME_PATH, then the newest Playwright Chromium, then 
   const pw = '/h/Library/Caches/ms-playwright';
   const bin = 'chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing';
   const files = new Set([pw, `${pw}/chromium-1194/${bin}`, `${pw}/chromium-1228/${bin}`, '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome']);
-  const exists = p => files.has(p);
+  const posix = p => p.replace(/\\/g, '/'); // path.join uses backslashes on Windows
+  const exists = p => files.has(posix(p));
   const readdir = () => ['chromium-1194', 'chromium_headless_shell-1228', 'chromium-1228', 'ffmpeg-1011'];
   assert.strictEqual(findChrome({ HOME: home, CHROME_PATH: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' }, exists, readdir),
     '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome');
   assert.throws(() => findChrome({ HOME: home, CHROME_PATH: '/missing' }, exists, readdir), /CHROME_PATH not found/);
-  assert.strictEqual(findChrome({ HOME: home }, exists, readdir), `${pw}/chromium-1228/${bin}`);
+  assert.strictEqual(posix(findChrome({ HOME: home }, exists, readdir)), `${pw}/chromium-1228/${bin}`);
   assert.strictEqual(findChrome({ HOME: '/nobody' }, exists, () => []), '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome');
   assert.throws(() => findChrome({ HOME: '/nobody' }, () => false, () => []), /no Chromium found/);
 });
